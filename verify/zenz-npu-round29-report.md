@@ -1,6 +1,6 @@
 # 第29ラウンド報告: upstream 1.7.186 取り込みと自動確定症状の切り分け
 
-日付: 2026-12-15
+日付: 2026-12-15 から 2026-12-16
 ブランチ: `zenz/npu-upstream-merge-20261216`
 マージコミット: `a9e5a953a`
 
@@ -202,12 +202,122 @@ bundled 辞書アセットを読む `ClassifiedDictionaryTest` の AssertionErro
 
 ## 5. 目標4: 実機チェック
 
-(実行後に追記)
+端末は NX741J(`192.168.55.28:5555`)。すべて `gate.sh with --project zenz-verify` 経由で実施した。
+スクリーンショットは `_artifacts/round29/`(非追跡)に置いた。
+
+### 5.1 導入
+
+| 項目 | 結果 |
+|---|---|
+| 変更前 | `1.7.163-npu` / 880 |
+| 変更後 | **`1.7.187-npu` / 952** |
+| 方法 | `adb install -r`(uninstall しない。学習データを保持) |
+| debug APK | **導入不可**(`INSTALL_FAILED_UPDATE_INCOMPATIBLE`、署名不一致) |
+| 復元 | 試験後に release APK へ戻した。最終状態は `1.7.187-npu`、DEBUGGABLE なし |
+
+**注意点として残す**: release APK は R8 で縮小済みのため、そのままでは instrumentation が
+全て `Process crashed`(shortMsg=Process crashed) になる。今回は debug APK と test APK を
+release 鍵(`CN=Sumire NPU`)で再署名して試験し、終了後に release へ戻した。
+`assembleNpuStandardReleaseAndroidTest` というタスクは存在しない(androidTest は debug のみ)。
+
+### 5.2 small 既定ロードと NPU 実使用(PASS)
+
+```text
+00:22:38 D IMEService: Zenz default model prepared: .../files/ggml-model-small-Q5_K_M.gguf
+00:22:38 I zenz-bridge: setNpuEnabled: 1
+00:22:38 I zenz-bridge: initModel: .../files/ggml-model-small-Q5_K_M.gguf
+00:22:38 I zenz-bridge: initModel: ADSP_LIBRARY_PATH=.../lib/arm64
+00:22:39 I zenz-bridge: initModel: loaded use_npu=1
+00:22:39 I zenz-bridge: prompt: profile=[職業:プログラマー] left=[] right=[] input=[アカサタ]
+00:22:39 D IMEService: Zenz live result accepted: input=あかさた result=あかさた
+```
+
+`use_npu=1` は HTP バックエンドでロードされたことを示す。`ADSP_LIBRARY_PATH` に skel の
+配置先が入っており、マージ後も NPU 経路が生きている。
+
+### 5.3 せいどがたかい(PASS)
+
+```text
+ZenzRuntimeServiceNpuTest
+Time: 3.242
+OK (1 test)
+```
+
+このクラスは `セイドガタカイ -> 精度が高い` を assert している(`ZenzRuntimeServiceNpuTest.kt:22`)。
+同時刻の logcat に `prompt: input=[セイドガタカイ]` と `input=[カンジヘンカン]` など4件が出ている。
+
+### 5.4 その他の実機試験
+
+| 試験 | 結果 | 備考 |
+|---|---|---|
+| `ZenzImeFourReadingInstrumentedTest` | **OK (10.791s)** | 実 IME 経由で4読み一発 |
+| `ZenzImeStabilityInstrumentedTest` | **OK** | logcat に `live result accepted` が約6秒間隔で12回 |
+| `BunsetsuAndConversionRangeDeviceTest` | **OK (168.396s)** | `-e bunsetsu_device_test true` で実行。文節+ライブ併用の実キー操作 |
+| `ZenzImeSpeedInstrumentedTest` | 1回 OK (22.064s)、以降2回 FAILED | 失敗時は `round=N typed=[] SKIP`。入力が編集欄に届かない試験側の不安定さ |
+| `PhysicalCandidateCompositionInstrumentedTest` | 18/18 FAILED | `A physical or emulator hardware keyboard is required`。前提未充足 |
+
+`BunsetsuAndConversionRangeDeviceTest` は既定で `assumeTrue(... == "true")` によりスキップされる。
+引数なしで流すと `OK (0.038s)` と表示されて「通った」ように見えるので注意。
+
+### 5.5 自動確定症状の切り分け(未完了)
+
+**結論から書く: 症状の再現も、修正後の非再現も、自動では確認できていない。**
+
+- 対象アプリは端末に入っている(Tor Browser、Brave、Chrome、Aerium、`com.box.gallery.qwen4`)
+- ただし「特定の入力欄でライブ変換中に勝手に確定する」を出すには、IME のキーボードを
+  実際に叩いて未確定文字列を育てる必要がある
+- `adb shell input text` は IME を迂回して編集欄に直接入るため、ライブ変換が動かない
+- 試験側の IME 駆動も不安定で、`ZenzImeSpeedInstrumentedTest` は 2 回とも `typed=[]` で
+  入力が成立しなかった
+- zenz OFF / ライブ変換 OFF の比較試験は、所有者が使用中の端末の設定を触ることになるため
+  実施していない(再現が取れていない段階で設定を切り替えても切り分けにならない)
+
+切り分けは所有者の手動試験が要る。手順を 5.6 に残す。
+
+### 5.6 所有者向けの切り分け手順
+
+1. 症状が出る入力欄(X 検索欄、ブラウザ内の該当サイト、Qwen)を開く
+2. ライブ変換 ON のまま、未確定のまま長めに入力する(例: `きょうはいいてんきですね`)
+3. 「確定していないのに候補欄が消えて文字が確定する」瞬間の直後に次を取る
+   - `adb shell logcat -d -t 2000 | grep -E "IMEService|zenz-bridge|candidate"`
+   - 画面のスクリーンショット
+4. 設定で zenz を OFF にして同じ操作を繰り返す
+5. 設定でライブ変換を OFF にして同じ操作を繰り返す
+6. 1.7.187-npu と 1.7.163-npu で結果が変わるかを記録する
+
+1.7.187-npu には 1.7.184-186 の修正(`e2f15d06a` の PreeditCompositionState 原子化、
+`3c3a7ffb8` の長文カーソル飛び、`e5b1e6841` の文節+ライブ自己キャンセル)が入っている。
+`BunsetsuAndConversionRangeDeviceTest` が実機で通っていることは、その領域が少なくとも
+壊れていないことの傍証になる。
+
+### 5.7 ゲート記録
+
+測定は `gate.sh with --project zenz-verify` で1回ずつ包んで実行した。測定終了後の status:
+
+```text
+== NPU gate status 2026-12-16 00:32:26 ==
+lock:   HELD project=oasis pid=3116 since=2026-12-16 00:32:18 age=0s src=heartbeat
+token:  oasis pid=3116 at=2026-12-16 00:32:18
+mem:    MemAvailable=7 GB (7926064 kB)
+```
+
+待機中は oasis がロックを保持しており、`gate with` の中で待ってから取得した
+(打ち切り報告はしていない)。最終状態: 端末は `1.7.187-npu` release、既定 IME は npu 版。
 
 ## 6. 申し送り
 
-- 案B(Nazuna を npu に載せる)は round30 の候補。今回 npu は Nazuna 非対応のまま
-- `app` ユニットテストのベースライン取得は未実施。Windows/Robolectric の SQLite 問題を切り分けるなら
+- 実機は `1.7.187-npu`(release 署名)に更新済み。学習データは保持(uninstall していない)。
+  既定 IME も npu 版のまま
+- 自動確定症状は**未再現・未切り分け**。5.6 の手順で所有者の手動試験が要る
+- `BunsetsuAndConversionRangeDeviceTest` は引数なしだと assume スキップで「OK」に見える。
+  CI や次回以降で回すときは `-e bunsetsu_device_test true` を必ず付ける
+- release APK は R8 縮小済みで instrumentation が動かない。実機の計測は
+  debug APK + test APK を release 鍵で再署名して行い、終了後に release へ戻す運用にした
+- `app` ユニットテストのベースラインは未取得。Windows/Robolectric の SQLite 問題を切り分けるなら
   Linux かエミュレータ上の CI で回すのが早い
+- 案B(Nazuna を npu に載せる)は round30 の候補。今回 npu は Nazuna 非対応のまま
+  (`CandidateRerankerProvider` / `LexicalEdgeScorerProvider` は no-op スタブ)
 - `TARGET_GGUF_FILENAME` は上流でも `nazuna-xsmall-q4_k_m.gguf` のまま(q8_0 同梱に合わせていない)。
   npu 側も同じ値をコピーしている。上流の不整合なので触っていない
+- ビルド再現性のため `zenz/build.gradle` を修正した。`local.properties` に
+  `zenzModelBash` と `zenzSmallModel` が要る(3.3 節を参照)
