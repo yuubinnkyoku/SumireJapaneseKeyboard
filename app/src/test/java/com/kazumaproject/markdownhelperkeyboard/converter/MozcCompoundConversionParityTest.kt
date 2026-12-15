@@ -5,6 +5,7 @@ import com.kazumaproject.Louds.with_term_id.LOUDSWithTermId
 import com.kazumaproject.connection_id.ConnectionIdBuilder
 import com.kazumaproject.dictionary.TokenArray
 import com.kazumaproject.markdownhelperkeyboard.converter.bitset.SuccinctBitVector
+import com.kazumaproject.markdownhelperkeyboard.converter.compact.CompactDictionaryTriple
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.Candidate
 import com.kazumaproject.markdownhelperkeyboard.converter.engine.EnglishEngine
 import com.kazumaproject.markdownhelperkeyboard.converter.engine.KanaKanjiEngine
@@ -150,11 +151,26 @@ internal object TestEngineFactory {
 
     fun create(
         connectionMatrix: ConnectionMatrix.CostTable = ConnectionMatrix.fromShortArray(readConnectionIds()),
+        systemOverride: CompactDictionaryTriple? = null,
+        systemNgramDictionaryProvider: () -> com.kazumaproject.markdownhelperkeyboard.converter.ngram.SystemNgramDictionary = {
+            com.kazumaproject.markdownhelperkeyboard.converter.ngram.EmptySystemNgramDictionary
+        },
+        ngramRuleScorerProvider: (() -> com.kazumaproject.markdownhelperkeyboard.converter.path_algorithm.NgramRuleScorer)? = null,
     ): KanaKanjiEngine {
         val englishEngine = mock<EnglishEngine>()
         whenever(englishEngine.getCandidates(any(), any())).thenReturn(emptyList<Candidate>())
 
-        val system = loadTriple("system/tango.dat.zip", "system/yomi.dat.zip", "system/token.dat.zip")
+        val system = systemOverride?.let {
+            TripleData(
+                tangoTrie = it.tangoTrie,
+                yomiTrie = it.yomiTrie,
+                tokenArray = it.tokenArray,
+                succinctBitVectorLBSYomi = it.yomiLbsIndex,
+                succinctBitVectorIsLeafYomi = it.yomiLeafIndex,
+                succinctBitVectorTokenArray = it.tokenIndex,
+                succinctBitVectorTangoLBS = it.tangoLbsIndex,
+            )
+        } ?: loadTriple("system/tango.dat.zip", "system/yomi.dat.zip", "system/token.dat.zip")
         val singleKanji = loadTriple(
             "single_kanji/tango_singleKanji.dat",
             "single_kanji/yomi_singleKanji.dat",
@@ -187,7 +203,14 @@ internal object TestEngineFactory {
         return KanaKanjiEngine().also {
             it.buildEngine(
                 graphBuilder = GraphBuilder(),
-                findPath = FindPath(),
+                findPath = if (ngramRuleScorerProvider != null) {
+                    FindPath(
+                        ngramRuleScorerProvider = ngramRuleScorerProvider,
+                        systemNgramDictionaryProvider = systemNgramDictionaryProvider,
+                    )
+                } else {
+                    FindPath(systemNgramDictionaryProvider = systemNgramDictionaryProvider)
+                },
                 connectionMatrix = connectionMatrix,
                 systemTangoTrie = system.tangoTrie,
                 systemYomiTrie = system.yomiTrie,

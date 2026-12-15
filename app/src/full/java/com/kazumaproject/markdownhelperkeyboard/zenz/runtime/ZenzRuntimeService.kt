@@ -30,12 +30,26 @@ class ZenzRuntimeService : Service() {
     private val actorScope = CoroutineScope(SupervisorJob() + actorDispatcher)
     private val latestRequestId = AtomicLong(NO_REQUEST)
     private val activeRequestId = AtomicLong(NO_REQUEST)
+    private val instanceEpoch = serviceEpoch.incrementAndGet()
+
+    @Volatile
+    private var destroyed = false
 
     @Volatile
     private var initialized = false
 
     @Volatile
     private var initializedModelPath: String? = null
+
+    internal interface EngineHooks {
+        fun initModel(modelPath: String): Boolean
+        fun setRuntimeConfig(nCtx: Int, nThreads: Int)
+        fun closeModel()
+        fun cancelCurrent()
+        fun interruptCurrent()
+    }
+
+    internal var engineHooks: EngineHooks = DefaultEngineHooks
 
     private val binder = object : IZenzRuntime.Stub() {
         override fun initialize(
@@ -46,6 +60,7 @@ class ZenzRuntimeService : Service() {
             callback: IZenzRuntimeCallback,
         ) {
             submit(requestId, callback) {
+                if (destroyed || serviceEpoch.get() != instanceEpoch) return@submit
                 if (!initialized || initializedModelPath != modelPath) {
                     initialized = false
                     initializedModelPath = null
@@ -58,14 +73,21 @@ class ZenzRuntimeService : Service() {
                             ZenzEngine.isNpuAvailable(),
                         )
                     }
-                    val loaded = ZenzEngine.initModel(modelPath)
+                    val loaded = engineHooks.initModel(modelPath)
+                    if (destroyed || serviceEpoch.get() != instanceEpoch) {
+                        if (loaded && serviceEpoch.get() == instanceEpoch) {
+                            closeNativeRuntime()
+                        }
+                        return@submit
+                    }
                     if (!loaded) {
                         callback.safeError(requestId, "Could not load the Zenz model.")
                         return@submit
                     }
                     initializedModelPath = modelPath
                 }
-                ZenzEngine.setRuntimeConfig(nCtx, nThreads)
+                if (destroyed || serviceEpoch.get() != instanceEpoch) return@submit
+                engineHooks.setRuntimeConfig(nCtx, nThreads)
                 initialized = true
                 callback.safeReady(requestId, android.os.Process.myPid())
             }
@@ -157,7 +179,7 @@ class ZenzRuntimeService : Service() {
         override fun cancel(requestId: Long) {
             val cancelledQueuedRequest = latestRequestId.compareAndSet(requestId, NO_REQUEST)
             if (cancelledQueuedRequest || activeRequestId.get() == requestId) {
-                ZenzEngine.cancelCurrent()
+                engineHooks.cancelCurrent()
             }
         }
 
@@ -169,7 +191,7 @@ class ZenzRuntimeService : Service() {
 
         override fun closeEngine() {
             latestRequestId.set(NO_REQUEST)
-            ZenzEngine.cancelCurrent()
+            engineHooks.cancelCurrent()
             actorScope.launch {
                 closeNativeRuntime()
             }
@@ -183,9 +205,12 @@ class ZenzRuntimeService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        destroyed = true
         latestRequestId.set(NO_REQUEST)
-        ZenzEngine.cancelCurrent()
-        closeNativeRuntime()
+        engineHooks.cancelCurrent()
+        if (serviceEpoch.get() == instanceEpoch) {
+            closeNativeRuntime()
+        }
         actorScope.cancel()
         actorDispatcher.closeIfPossible()
         actorExecutor.shutdownNow()
@@ -213,7 +238,7 @@ class ZenzRuntimeService : Service() {
     ) {
         latestRequestId.set(requestId)
         // The next review attempt has its own Binder ID but belongs to the same draft review.
-        ZenzEngine.interruptCurrent()
+        engineHooks.interruptCurrent()
         actorScope.launch {
             if (!isLatest(requestId)) return@launch
             activeRequestId.set(requestId)
@@ -234,10 +259,11 @@ class ZenzRuntimeService : Service() {
         }
     }
 
-    private fun isLatest(requestId: Long): Boolean = latestRequestId.get() == requestId
+    private fun isLatest(requestId: Long): Boolean =
+        !destroyed && latestRequestId.get() == requestId
 
     private fun closeNativeRuntime() {
-        runCatching { ZenzEngine.closeModel() }
+        runCatching { engineHooks.closeModel() }
             .onFailure { Timber.w(it, "Failed to close Zenz native runtime") }
         initialized = false
         initializedModelPath = null
@@ -286,5 +312,15 @@ class ZenzRuntimeService : Service() {
 
     companion object {
         private const val NO_REQUEST = -1L
+        private val serviceEpoch = AtomicLong(0L)
+
+        private val DefaultEngineHooks = object : EngineHooks {
+            override fun initModel(modelPath: String): Boolean = ZenzEngine.initModel(modelPath)
+            override fun setRuntimeConfig(nCtx: Int, nThreads: Int) =
+                ZenzEngine.setRuntimeConfig(nCtx, nThreads)
+            override fun closeModel() = ZenzEngine.closeModel()
+            override fun cancelCurrent() = ZenzEngine.cancelCurrent()
+            override fun interruptCurrent() = ZenzEngine.interruptCurrent()
+        }
     }
 }
