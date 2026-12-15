@@ -23,6 +23,11 @@ def zenzModelAssetName = providers.gradleProperty("zenzModelAssetName")
 def zenzModelHfToken = providers.gradleProperty("zenzModelHfToken")
         .orElse(localProperties.getProperty("zenzModelHfToken") ?: System.getenv("HF_TOKEN") ?: "")
         .get()
+// bash that can read the Windows paths below. The WSL bash cannot see D:/, so the
+// machine picks the working one here.
+def zenzModelBash = providers.gradleProperty("zenzModelBash")
+        .orElse(localProperties.getProperty("zenzModelBash") ?: System.getenv("ZENZ_BASH") ?: "bash")
+        .get()
 def defaultZenzModelCacheDir = rootProject.layout.projectDirectory.dir(".gradle/zenz-model-cache").asFile.absolutePath
 def zenzModelCacheDir = providers.gradleProperty("zenzModelCacheDir")
         .orElse(localProperties.getProperty("zenzModelCacheDir") ?: System.getenv("ZENZ_MODEL_CACHE_DIR") ?: defaultZenzModelCacheDir)
@@ -187,17 +192,20 @@ def prepareZenzModel = tasks.register("prepareZenzModel", Exec) {
     inputs.property("assetName", zenzModelAssetName)
     outputs.file(new File(outputDir, zenzModelAssetName))
 
-    commandLine "bash", "${project.projectDir}/scripts/prepare_zenz_model.sh"
+    // The script runs under bash, so backslashes in Windows paths would be eaten.
+    def posixPath = { File f -> f.absolutePath.replace('\\', '/') }
+
+    commandLine zenzModelBash, posixPath(new File(project.projectDir, "scripts/prepare_zenz_model.sh"))
     environment "ZENZ_MODEL_REPO", zenzModelRepo
     environment "ZENZ_MODEL_REVISION", zenzModelRevision
     environment "ZENZ_MODEL_QUANTIZATION", zenzModelQuantization
     environment "ZENZ_MODEL_ASSET_NAME", zenzModelAssetName
-    environment "ZENZ_MODEL_OUTPUT_DIR", outputDir.absolutePath
-    environment "ZENZ_MODEL_WORK_DIR", layout.buildDirectory.dir("intermediates/zenzModel").get().asFile.absolutePath
+    environment "ZENZ_MODEL_OUTPUT_DIR", posixPath(outputDir)
+    environment "ZENZ_MODEL_WORK_DIR", posixPath(layout.buildDirectory.dir("intermediates/zenzModel").get().asFile)
     environment "ZENZ_MODEL_HF_TOKEN", zenzModelHfToken
-    environment "ZENZ_LLAMA_CPP_DIR", file("src/main/cpp/llama.cpp").absolutePath
+    environment "ZENZ_LLAMA_CPP_DIR", posixPath(file("src/main/cpp/llama.cpp"))
     if (zenzModelCacheDir) {
-        environment "ZENZ_MODEL_CACHE_DIR", zenzModelCacheDir
+        environment "ZENZ_MODEL_CACHE_DIR", zenzModelCacheDir.replace('\\', '/')
     }
 }
 
@@ -211,10 +219,28 @@ def prepareZenzNpuLibs = tasks.register("prepareZenzNpuLibs", Copy) {
     into new File(zenzNpuJniLibsRoot.get().asFile, "arm64-v8a")
 }
 
+// The npu flavor ships a second, larger zenz model. Point zenzSmallModel at a local
+// .gguf to package it as ggml-model-small-Q5_K_M.gguf. Other flavors skip this.
+def zenzSmallModelPath = providers.gradleProperty("zenzSmallModel")
+        .orElse(localProperties.getProperty("zenzSmallModel") ?: "")
+        .get()
+
+def prepareZenzSmallModel = tasks.register("prepareZenzSmallModel", Copy) {
+    group = "zenz"
+    description = "Copies the optional second zenz model into the APK assets."
+
+    from file(zenzSmallModelPath)
+    into generatedZenzAssetsDir
+    rename { "ggml-model-small-Q5_K_M.gguf" }
+}
+
 tasks.named("preBuild").configure {
     dependsOn(prepareZenzModel)
     if (zenzNpuEnabled) {
         dependsOn(prepareZenzNpuLibs)
+    }
+    if (zenzSmallModelPath) {
+        dependsOn(prepareZenzSmallModel)
     }
 }
 

@@ -211,6 +211,7 @@ class ComprehensiveMemoryLeakRegressionTest {
 
             override fun cancel(requestId: Long) = Unit
             override fun finishDraftReview(draftReviewId: String?) = Unit
+            override fun setLogitDumpPath(path: String?) = Unit
             override fun closeEngine() = Unit
         }
 
